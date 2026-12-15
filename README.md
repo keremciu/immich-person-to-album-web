@@ -1,4 +1,17 @@
-# Immich automatic Person -> Album
+# Immich automatic Person -> Album (with web UI)
+
+> **This is a fork of [alangrainger/immich-person-to-album](https://github.com/alangrainger/immich-person-to-album)**,
+> which provides the core idea and the syncing logic. The original is configured by hand-editing `config.json`.
+> This fork adds a password-protected **browser editor** so you can pick people and albums from your Immich server
+> and manage rules without touching JSON.
+>
+> **Why a separate repo?** The editor changes how the app is configured and run (it now includes an HTTP server,
+> a persistent config volume and a different Docker setup), so I'm maintaining it independently rather than
+> altering the original project's behavior. If you prefer the JSON-only approach, use the original.
+
+![The Album rules editor: connect an Immich account, then add person rules](./screenshot.jpg)
+
+*The web editor. Enter your Immich URL and API key, load your albums and people, then add rules.*
 
 Automatically add people (faces) to an album and keep that album up-to-date. You can then share that automatic person-album 
 with another user (for example, a shared album of your children).
