@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Immich album rules</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/editor.js"></script>
+</head>
+<body>
+<main>
+  <header><small>IMMICH / PERSON TO ALBUM</small><h1>Album rules</h1>
+    <p>Choose whose photos belong together. Send matches to one album or a separate album for each year.</p></header>
+  <p id="status" role="status">Loading configuration...</p>
+  <fieldset id="editor" disabled>
+    <section>
+      <h2>Connection</h2>
+      <div class="grid">
+        <label>Account<select id="account"></select></label>
+        <label>Account label<input id="name" placeholder="My library"></label>
+        <label>Immich server URL<input type="url" id="server" placeholder="http://immich-server:2283"></label>
+        <label>Immich API key<input type="password" id="key" autocomplete="off"></label>
+      </div>
+      <button id="discover">Load albums and people</button>
+    </section>
+    <section><h2>Person rules</h2><p>Load the library to pick people and albums by name. Create multiple rules to combine matches.</p>
+      <div id="rules"></div><button id="add">+ Add rule</button>
+    </section>
+    <section><h2>Sync</h2>
+      <label>Instance schedule (cron)<input id="schedule"></label>
+      <div class="actions"><button id="save">Save configuration</button><button id="run">Sync saved rules now</button></div>
+    </section>
+  </fieldset>
+</main>
+<template id="rule">
+  <article>
+    <div class="heading"><h3>Rule</h3><button data-field="remove">Remove rule</button></div>
+    <div class="grid">
+      <label>Description<input data-field="description" placeholder="Family photos"></label>
+      <label>Destination<select data-field="mode"><option value="album">Existing album</option><option value="years">One album per year</option><option value="shared">Follow a shared yearly series</option></select></label>
+      <label>Album<select data-field="albumId"></select></label>
+      <label>Yearly album name<input data-field="yearlyAlbumName" placeholder="Family {year}"></label>
+      <label>Shared yearly series<select data-field="sharedSeries"></select></label>
+      <label>Start (inclusive)<input data-field="dateFrom" placeholder="2020-01-01"></label>
+      <label>End (optional)<input data-field="dateTo" placeholder="2024-12-31"></label>
+    </div>
+    <p data-field="sharedHelp">Choose a series shared with this account as an editor. Each sync looks for albums from that owner with the same name pattern and a four-digit year. Missing years are skipped; this rule never creates albums or changes sharing. Leave both dates blank to include all shared years.</p>
+    <p>Use YYYY-MM-DD for whole UTC days, or a UTC timestamp such as 2024-06-01T12:00:00Z for an exact boundary (end excluded). Creating your own yearly albums requires a start date.</p>
+    <div class="grid">
+      <label>Include people<select multiple size="5" data-field="personIds"></select></label>
+      <label>Exclude people<select multiple size="5" data-field="excludePersonIds"></select></label>
+    </div>
+    <p>Use Ctrl or Command to select more than one person.</p>
+    <label>Match<select data-field="logic"><option value="OR">Any included person</option><option value="AND">All included people</option></select></label>
+    <label class="check"><input type="checkbox" data-field="noOtherPeople"> Nobody else in the photo</label>
+    <label class="check"><input type="checkbox" data-field="removeUnmatched"> Remove my unmatched photos from this album, including manually added photos</label>
+  </article>
+</template>
+</body>
+</html>

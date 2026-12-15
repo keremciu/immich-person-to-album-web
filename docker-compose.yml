@@ -1,7 +1,34 @@
 services:
   immich-person-to-album:
-    image: alangrainger/immich-person-to-album:latest
+    build: .
     container_name: immich-person-to-album
-    restart: always
+    restart: unless-stopped
+    init: true
+    environment:
+      CONFIG_UI_PASSWORD: "${CONFIG_UI_PASSWORD:?Set a private admin password in .env}"
+      NODE_OPTIONS: "--max-old-space-size=384"
+    ports:
+      # Loopback by default (reach it through an SSH tunnel). To open it on your LAN,
+      # set EDITOR_BIND in .env to this machine's LAN IP, e.g. EDITOR_BIND=192.168.8.12
+      - "${EDITOR_BIND:-127.0.0.1}:3000:3000"
     volumes:
-      - ./config.json:/data/config.json:ro
+      - album-rules:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.5
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  album-rules:

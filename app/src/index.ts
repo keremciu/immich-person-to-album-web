@@ -1,71 +1,56 @@
+import cron, { ScheduledTask } from 'node-cron'
+import { ConfigStore, connection, defaultSchedule } from './config'
 import { PersonToAlbum } from './function'
-import { init } from '@immich/sdk'
-import cron from 'node-cron'
+import { editor } from './editor'
 
-const pta = new PersonToAlbum()
+const password = process.env.CONFIG_UI_PASSWORD
+if (password && process.env.CONFIG) throw new Error('Choose either inline CONFIG or the writable configuration editor, not both')
+const store = new ConfigStore(undefined, process.env.CONFIG, Boolean(password))
 
-async function main () {
-  console.log(new Date().toISOString())
-
-  // Test connection to Immich
-  let immichAvailable = false
-  const pingUrl = pta.config.immichServer + '/api/server/ping'
+async function sync () {
+  const config = store.current
+  if (!config) return
+  console.log('Starting sync:', new Date().toISOString())
+  const pingUrl = config.immichServer + '/api/server/ping'
   try {
     const response = await fetch(pingUrl)
-    const result = await response.json()
-    immichAvailable = result.res === 'pong'
-  } catch (e) { }
-  if (!immichAvailable) {
-    console.log('Unable to ping Immich API on ' + pingUrl)
-    console.log('Make sure that URL is accessible to this container.')
-    console.log('You can test this by running:')
-    console.log(`docker exec immich-person-to-album sh -c "wget -qO- ${pingUrl}"`)
-    console.log('The result should be `{"res":"pong"}`')
+    if (!response.ok || (await response.json()).res !== 'pong') throw new Error('Unexpected ping response')
+  } catch (e) {
+    console.error(`Cannot reach Immich at ${pingUrl} from this container:`, e instanceof Error ? e.message : 'Ping failed')
     return
   }
-
-  for (const user of pta.config.users) {
-    // Init Immich SDK with the specified API key
-    init({ baseUrl: pta.config.immichServer + '/api', apiKey: user.apiKey })
-
-    // Process each of the person-album linkages
-    for (const link of user.personLinks) {
-      try {
-        await pta.processLink(link)
-      } catch (e) {
-        console.log(e)
-      }
-    }
-
-    // Remove the assets that no longer match, for the links that ask for it
+  for (const user of config.users) {
     try {
-      await pta.removeUnmatched(user.personLinks)
+      await new PersonToAlbum(connection(config.immichServer, user.apiKey)).sync(user.personLinks)
     } catch (e) {
-      console.log(e)
+      console.error('Account sync failed:', e instanceof Error ? e.message : 'Immich request failed')
     }
   }
   console.log('Waiting for next scheduled task...')
 }
 
-// Send the correct process error code for any uncaught exceptions
-// so that Docker can gracefully restart the container
-process.on('uncaughtException', (err) => {
-  console.error('There was an uncaught error', err)
-  process.exit(1)
-})
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('Unhandled Rejection at:', promise, 'reason:', reason)
-  process.exit(1)
-})
-process.on('SIGTERM', () => {
-  console.log('Received SIGTERM. Gracefully shutting down...')
-  process.exit(0)
-})
+let running = false
+function run () {
+  if (running || !store.current) return false
+  running = true
+  void sync().finally(() => { running = false })
+  return true
+}
 
-// Run on startup
+let task: ScheduledTask | undefined
+let activeSchedule: string | undefined
+function schedule () {
+  if (!store.current) return
+  const expression = store.current.schedule || defaultSchedule
+  if (activeSchedule === expression) return
+  task?.destroy()
+  task = cron.schedule(expression, () => { run() })
+  activeSchedule = expression
+}
 
-main()
-  .then(() => {
-    // Then afterwards run on a schedule
-    cron.schedule(pta.config.schedule || '0,30 * * * *', main)
-  })
+if (password) {
+  editor(store, password, schedule, run).listen(3000, () => console.log('Configuration editor listening on port 3000'))
+}
+process.on('SIGTERM', () => process.exit(0))
+schedule()
+run()

@@ -16,7 +16,43 @@ albums for all your users.
 
 ## Setup
 
-Take a copy of the [docker-compose.yml](https://github.com/alangrainger/immich-person-to-album/blob/main/docker-compose.yml) file.
+### Configure in the browser
+
+1. From this checkout, set `CONFIG_UI_PASSWORD` to a strong private password in a `.env` file next to [docker-compose.yml](./docker-compose.yml).
+2. Run `docker compose up --build -d`. Open **http://localhost:3000** and sign in as `admin` with that password.
+3. Enter the Immich server URL **as seen from the container** (not `localhost`), an account label, and that user's API key. Click **Load albums and people**.
+4. Add a rule. Pick people and either an existing album or **One album per year**. For example, give it the name `Family {year}` and start date `2021-01-01`.
+5. **Save configuration**, then **Sync saved rules now** or wait for the next scheduled run. Check `docker compose logs` for results. Use **New account** to add another user's key and rules.
+
+The editor writes `/data/config.json` in a named volume. It survives container replacement; back up the volume and protect it because it contains API keys in plain text. Keys are not sent back to the browser. Rule and schedule changes apply without restarting; a sync already in progress finishes with its original configuration. The cron schedule is shared by all accounts.
+
+Only a trusted admin should have access. **By default Compose publishes the editor on loopback only**, so you reach it through an SSH tunnel.
+
+To open it directly on your home network instead, set the machine's LAN IP in `.env` and recreate the container:
+
+```dotenv
+EDITOR_BIND=192.168.8.12
+```
+
+Then visit `http://192.168.8.12:3000`. The editor uses HTTP Basic authentication **without TLS**, so the admin password and any API key you paste cross the network unencrypted. Only do this on a trusted LAN, use a long unique password, never forward the port to the internet, and give the host a fixed or reserved IP (the container will not start if the bound address disappears). Docker publishes ports around most host firewalls (`ufw`), so restrict access at your router or in the Proxmox firewall if needed. For access from outside your LAN, use an SSH tunnel, a VPN, or an HTTPS reverse proxy.
+
+### Resource limits
+
+The Compose file keeps the container small and contained: 0.5 CPU, 512 MB memory (no swap), a 384 MB Node heap, 64 processes, rotated logs (3 × 10 MB), a read-only root filesystem (only the `/data` volume is writable), no Linux capabilities, and `no-new-privileges`. At idle it uses roughly 20–60 MB. A first sync of a very large library is the heaviest case: the sync keeps only the IDs it needs, and a 100,000-photo backfill peaked at about 345 MB in testing. If you have far more photos per rule, raise `mem_limit` and `--max-old-space-size` together. Inside a Proxmox LXC, Docker applies these limits within the container's own limits, so also check the CT's memory allocation.
+
+### Two accounts contributing to the same yearly albums
+
+For a step-by-step walkthrough, see [Share yearly Immich albums with your partner](./CONFIGURATION-GUIDE.md).
+
+1. On the owner's account, use **One album per year** as usual. In Immich, share at least one of those albums (e.g. `Family 2025`) with the contributor as an **editor**.
+2. In the configuration UI, select the contributor's account, **Load albums and people**, and add a rule. Choose **Follow a shared yearly series**. Pick `Family {year}` from the intended owner and select people from the contributor's library.
+3. Save once. Each sync uses the photo's UTC capture year to find the corresponding editable album. For example, once `Family 2026` is shared with the contributor, the same rule picks it up. Leave the dates blank to include past and future shared albums, or set bounds to narrow the matches.
+
+The picker recognizes names containing exactly one four-digit number (not part of a longer number). It groups by exact name pattern **and owner ID**. An owned, view-only or differently owned album is never used by this rule. If two editable albums from that owner have the same matching name, the rule reports the ambiguity instead of writing to either. It never creates an album or changes anyone's access; the owner still controls which years to share.
+
+### Headless configuration (existing deployments)
+
+Omit `CONFIG_UI_PASSWORD` and the port mapping to run the scheduler without a web server. The existing read-only file mount and inline `CONFIG` are still supported. For example:
 
 ```yaml
 services:
@@ -27,11 +63,7 @@ services:
       - ./config.json:/data/config.json:ro
 ```
 
-There are two methods for specifying the config options:
-
-### Configure via `config.json` file
-
-1. Next to your `docker-compose.yml` file, put a copy of [config.json](https://github.com/alangrainger/immich-person-to-album/blob/main/data/config.json.example).
+1. Next to your `docker-compose.yml` file, put a copy of [config.json.example](./data/config.json.example) named `config.json`.
 2. Edit the `config.json` file as required.
 
 ### ...or via Inline configuration
@@ -46,12 +78,12 @@ Alternatively, you can add the configuration inline in your `docker-compose.yml`
           "schedule": "*/30 * * * *",
           "users": [
             {
-              "apiKey": "XXXXXXXXXX",       # Immich user's API key (read-only access)
+              "apiKey": "XXXXXXXXXX",
               "personLinks": [
                 {
                   "description": "Joe and Anna together",
-                  "albumId": "ZZZZZZZZZZ",                    # Shared album ID
-                  "personIds": ["YYYYYYYYYY", "WWWWWWWWWW"],  # Joe's and Anna's person IDs
+                  "albumId": "ZZZZZZZZZZ",
+                  "personIds": ["YYYYYYYYYY", "WWWWWWWWWW"],
                   "logic": "AND",
                   "noOtherPeople": true
                 }
@@ -61,11 +93,17 @@ Alternatively, you can add the configuration inline in your `docker-compose.yml`
         }
 ```
 
+For migration to the editor, place your existing JSON at `config.json` in a **writable directory** mounted at `/data` (the container's `node` user, UID 1000, needs write access). Do not use a single-file bind mount: the editor saves by renaming a new file into place. Remove inline `CONFIG` before enabling the editor.
+
 ### Person link options
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `albumId` | Yes | | The album to add photos to. |
+| `albumId` | Unless yearly | | The existing album to add photos to. |
+| `yearlyAlbumName` | Instead of `albumId` | | Name template containing `{year}`, e.g. `Family {year}`. Requires `dateFrom`. |
+| `sharedSeries` | Instead of `albumId` or `yearlyAlbumName` | | Follow editable shared albums, e.g. `{"ownerId":"OWNER_ID","template":"Family {year}"}`. The editor fills in both values. |
+| `dateFrom` | Only for `yearlyAlbumName` | | Inclusive start of the Immich capture-time (`takenAt`) range, in UTC. Optional for existing albums and shared series. |
+| `dateTo` | No | | Inclusive calendar day (`YYYY-MM-DD`), or **exclusive** exact UTC timestamp (e.g. `2025-01-01T12:00:00Z`). |
 | `personIds` | Yes | | A list of one or more person IDs. |
 | `logic` | With 2+ people | | `AND` needs every person in the photo. `OR` needs at least one of them. Required when `personIds` has more than one person. |
 | `excludePersonIds` | No | `[]` | Photos containing any of these people are not added. |
@@ -77,6 +115,8 @@ Alternatively, you can add the configuration inline in your `docker-compose.yml`
 - You can point two links at the same album to combine different rules.
 - `noOtherPeople` only counts faces that have been assigned to a person. Unnamed faces and hidden people do not block a photo.
 - Photos are only ever added to an album, never removed, unless you set `removeUnmatched`.
+- Either date bound can be omitted for an existing album. For all of 2024, use `2024-01-01` through `2024-12-31`. Dates filter when the asset was taken, not when it was uploaded.
+- An owned yearly rule (`yearlyAlbumName`) splits the selected range at January 1 UTC. Leave the end blank to include new years automatically. Only years with matches create an album. Each run reuses a **unique, exactly named album owned by that account**; shared-with-me albums are not adopted. Duplicate owned names are reported instead of guessing. A rename or template change can cause a new album to be created; old albums are not renamed or deleted.
 
 ### Removing photos that no longer match
 
@@ -100,9 +140,9 @@ Set `"removeUnmatched": true` on a link to keep its album in sync. This is usefu
 4. Go to API Keys
 5. Click **New API Key**
 6. Give it a name
-7. Add the permissions of `asset.read` and `albumAsset.create` (plus `albumAsset.delete` and `user.read` if you use `removeUnmatched`)
+7. Grant `asset.read` and `albumAsset.create` for syncing. Add `person.read` and `album.read` for editor discovery. Following a shared series needs `album.read` but **not** `album.create`; creating owned yearly albums needs both. Add `albumAsset.delete` and `user.read` if you enable `removeUnmatched`.
 8. Click **Create**
-9. Copy the new API key and put it in your config file 
+9. Copy the new API key into the editor or your headless configuration.
 
 ### Get your person and album IDs
 

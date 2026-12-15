@@ -1,7 +1,10 @@
-import { Link, LinkConfig, Config } from './types'
+import { Link, LinkConfig, Rule } from './types'
+import { normaliseRule, years } from './rules'
+import { sharedLinks, sharedYearlyAlbums } from './shared-series'
 import {
   addAssetsToAlbum,
-  AssetResponseDto,
+  createAlbum,
+  getAllAlbums,
   getMyUser,
   IdsFilter,
   removeAssetFromAlbum,
@@ -9,81 +12,86 @@ import {
   SearchFilterBranch,
   searchAssets
 } from '@immich/sdk'
-import path from 'path'
 
 /** Maximum number of assets in one search page, and in one add-to-album request */
 const PAGE_SIZE = 1000
 
+/** The only asset fields the sync reads. Keeping just these bounds memory on large libraries. */
+interface FoundAsset {
+  id: string;
+  ownerId: string;
+  people?: { id: string }[];
+}
+
 export class PersonToAlbum {
-  config: Config
+  constructor (private readonly options: { baseUrl: string; headers: { 'x-api-key': string }; redirect: 'error' }) {}
 
-  constructor () {
-    this.initConfig()
-  }
-
-  /**
-   * Read the config.json file or parse the CONFIG env value to get the configuration
-   */
-  initConfig () {
-    try {
-      if (process.env.CONFIG) {
-        // Attempt to parse docker-compose config string into JSON (if specified)
-        this.config = JSON.parse(process.env.CONFIG)
-      } else {
-        const configJson = require(path.resolve('../data/config.json'))
-        if (typeof configJson === 'object') this.config = configJson
+  async sync (configs: LinkConfig[]) {
+    const resolved: Link[] = []
+    let incomplete = false
+    let owned: Awaited<ReturnType<typeof getAllAlbums>> | undefined
+    let shared: ReturnType<typeof sharedYearlyAlbums> | undefined
+    for (const config of configs) {
+      try {
+        const rule = normaliseRule(config)
+        if (rule.description) console.log(`=== ${rule.description} ===`)
+        if (!('yearlyAlbumName' in rule)) {
+          let links: Link[]
+          if ('sharedSeries' in rule) {
+            shared ??= sharedYearlyAlbums(await getAllAlbums({ isOwned: false }, this.options))
+            links = sharedLinks(rule, shared)
+            if (!links.length) console.log(` - No editable shared albums in range for "${rule.sharedSeries.template}" from the selected owner`)
+          } else {
+            links = [rule]
+          }
+          for (const link of links) {
+            resolved.push(link)
+            await this.add(link.albumId, await this.matchingIds(link, link.albumId))
+          }
+          continue
+        }
+        owned ??= await getAllAlbums({ isOwned: true }, this.options)
+        for (const { name, takenAt } of years(rule)) {
+          const matches = owned.filter(x => x.albumName === name)
+          if (matches.length > 1) throw new Error(`More than one owned album named "${name}"; resolve the duplicate names`)
+          let album = matches[0]
+          const scoped = { ...rule, takenAt }
+          const ids = await this.matchingIds(scoped, album?.id)
+          if (!album) {
+            if (!ids.length) continue
+            album = await createAlbum({ createAlbumDto: { albumName: name } }, this.options)
+            owned.push(album)
+          }
+          resolved.push({ ...scoped, albumId: album.id })
+          await this.add(album.id, ids)
+        }
+      } catch (e) {
+        incomplete = true
+        console.error('Rule failed:', e instanceof Error ? e.message : 'Immich request failed')
       }
-    } catch (e) {
-      console.log(e)
-      console.log('Unable to parse config file.')
     }
+    // An unresolved yearly rule could share a destination with any other rule of this user.
+    if (incomplete) console.warn('Skipping unmatched removal for this user because a rule failed.')
+    else await this.removeUnmatched(resolved)
   }
 
-  /**
-   * Apply the defaults to a config link and check its fields. Throws if the link is invalid.
-   */
-  normaliseLink (config: LinkConfig): Link {
-    const personIds = config.personIds ?? (config.personId ? [config.personId] : [])
-    // The logic makes no difference for one person, so it is only necessary for two or more
-    const logic = config.logic ?? (personIds.length === 1 ? 'OR' : undefined)
-    const excludePersonIds = config.excludePersonIds ?? []
-
-    if (!config.albumId) throw new Error('Invalid link: albumId is missing')
-    if (!personIds.length) throw new Error('Invalid link: personIds is empty')
-    if (logic !== 'AND' && logic !== 'OR') throw new Error(`Invalid link: set logic to AND or OR, not ${logic}`)
-    const overlap = personIds.filter(id => excludePersonIds.includes(id))
-    if (overlap.length) throw new Error(`Invalid link: ${overlap.join(', ')} is in personIds and excludePersonIds`)
-
-    return {
-      description: config.description,
-      albumId: config.albumId,
-      personIds,
-      logic,
-      excludePersonIds,
-      noOtherPeople: config.noOtherPeople === true,
-      removeUnmatched: config.removeUnmatched === true
-    }
-  }
-
-  async processLink (config: LinkConfig) {
-    if (config.description) console.log(`=== ${config.description} ===`)
-    const link = this.normaliseLink(config)
-    console.log(`Adding ${link.logic} of people ${link.personIds.join(', ')} to album ${link.albumId}`)
-
+  private async matchingIds (link: Rule, albumId?: string) {
     const personIds: IdsFilter = link.logic === 'AND' ? { all: link.personIds } : { any: link.personIds }
     if (link.excludePersonIds.length) personIds.none = link.excludePersonIds
+    const assets = await this.searchAll({ personIds, takenAt: link.takenAt, albumIds: albumId ? { none: [albumId] } : undefined }, link.noOtherPeople)
+    return this.applyNoOtherPeople(link, assets).map(x => x.id)
+  }
 
-    const assets = await this.searchAll({ personIds, albumIds: { none: [link.albumId] } }, link.noOtherPeople)
-    const ids = this.applyNoOtherPeople(link, assets).map(x => x.id)
-
+  private async add (albumId: string, ids: string[]) {
     for (let i = 0; i < ids.length; i += PAGE_SIZE) {
-      await addAssetsToAlbum({
-        id: link.albumId,
+      const results = await addAssetsToAlbum({
+        id: albumId,
         bulkIdsDto: { ids: ids.slice(i, i + PAGE_SIZE) }
-      })
+      }, this.options)
+      const failed = results.find(x => !x.success && x.error !== 'duplicate')
+      if (failed) throw new Error(`Could not add ${failed.id} to album ${albumId}: ${failed.error}`)
     }
-    console.log(` - Added ${ids.length} assets`)
-    console.log()
+    console.log(` - Added ${ids.length} assets to album ${albumId}`)
   }
 
   /**
@@ -93,13 +101,15 @@ export class PersonToAlbum {
    * filters on that album, so this collects every page before the caller adds or removes assets.
    */
   async searchAll (filter: SearchFilter, withPeople = false) {
-    const assets: AssetResponseDto[] = []
+    const assets: FoundAsset[] = []
     let cursor: string | undefined
     do {
       const res = await searchAssets({
         metadataSearchDto: { filter, withPeople: withPeople || undefined, size: PAGE_SIZE, cursor }
-      })
-      assets.push(...res.assets.items)
+      }, this.options)
+      for (const { id, ownerId, people } of res.assets.items) {
+        assets.push({ id, ownerId, people: people?.map(person => ({ id: person.id })) })
+      }
       cursor = res.assets.nextCursor ?? undefined
     } while (cursor)
     return assets
@@ -111,17 +121,16 @@ export class PersonToAlbum {
    *
    * @param configs - All the links of one user
    */
-  async removeUnmatched (configs: LinkConfig[]) {
+  async removeUnmatched (configs: Link[]) {
     const albumIds = new Set(configs.filter(x => x.removeUnmatched === true).map(x => x.albumId))
     if (!albumIds.size) return
     // Other users can add assets to a shared album. Those assets are never removed.
-    const userId = (await getMyUser()).id
+    const userId = (await getMyUser(this.options)).id
 
     for (const albumId of albumIds) {
       console.log(`Removing unmatched assets from album ${albumId}`)
       try {
-        // An invalid link throws here, and the album is then left as it is
-        const links = configs.filter(x => x.albumId === albumId).map(x => this.normaliseLink(x))
+        const links = configs.filter(x => x.albumId === albumId)
 
         /*
         A person ID stops matching when the person is merged or face recognition is reset.
@@ -147,7 +156,7 @@ export class PersonToAlbum {
           await removeAssetFromAlbum({
             id: albumId,
             bulkIdsDto: { ids: ids.slice(i, i + PAGE_SIZE) }
-          })
+          }, this.options)
         }
         console.log(` - Removed ${ids.length} assets`)
       } catch (e) {
@@ -167,6 +176,8 @@ export class PersonToAlbum {
       ? link.personIds.map(id => ({ personIds: { none: [id] } }))
       : [{ personIds: { none: link.personIds } }]
     if (link.excludePersonIds.length) branches.push({ personIds: { any: link.excludePersonIds } })
+    if (link.takenAt?.gte) branches.push({ takenAt: { lt: link.takenAt.gte } })
+    if (link.takenAt?.lt) branches.push({ takenAt: { gte: link.takenAt.lt } })
     return branches
   }
 
@@ -178,7 +189,7 @@ export class PersonToAlbum {
     for (const id of new Set(personIds)) {
       const res = await searchAssets({
         metadataSearchDto: { filter: { personIds: { any: [id] } }, size: 1 }
-      })
+      }, this.options)
       if (!res.assets.items.length) missing.push(id)
     }
     return missing
@@ -187,7 +198,7 @@ export class PersonToAlbum {
   /**
    * When `noOtherPeople` is set, remove the assets that contain a person who is not in `personIds`
    */
-  applyNoOtherPeople (link: Link, assets: AssetResponseDto[]) {
+  applyNoOtherPeople (link: Rule, assets: FoundAsset[]) {
     if (!link.noOtherPeople) return assets
     return assets.filter(asset => {
       // Each search result contains a person from the link, so an empty list means Immich did not send the people
