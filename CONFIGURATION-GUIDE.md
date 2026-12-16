@@ -59,4 +59,5 @@ You can close the browser (and the SSH tunnel, if you use it) when finished. The
 
 - **The shared series isn't listed:** select your partner's account and click **Load albums and people** again after sharing. Confirm the role is editor and the album name contains exactly one four-digit year, as in `Family 2025`.
 - **Photos aren't added:** check the capture date, the faces selected under that account, and the match setting. If the owner has two eligible albums with the same name, resolve the duplicate; the sync won't guess.
-- **Check the last sync:** in the CT, from the Compose project directory, run `docker compose logs --tail=50`. Saving a rule doesn't immediately run it; click **Sync saved rules now** or wait for the schedule.
+- **Check the last sync:** the result appears under each rule in the editor. Click **Check rules** for a preview that changes nothing. The full log is available in the CT, from the Compose project directory, with `docker compose logs --tail=50`. Saving a rule doesn't immediately run it; click **Sync saved rules now** or wait for the schedule.
+- **A person "no longer exists":** Immich gives people new IDs when you re-run facial recognition for all assets, and merging people retires an ID. Click **Check rules** and use the suggested replacement, or choose the person again.

@@ -33,8 +33,11 @@ export function normaliseRule (config: unknown): Rule {
   if (logic !== 'AND' && logic !== 'OR') throw new Error('Select AND or OR for multiple people')
   if (personIds.some(id => excludePersonIds.includes(id))) throw new Error('A person cannot be both included and excluded')
   if (config.description !== undefined && typeof config.description !== 'string') throw new Error('Invalid description')
-  for (const field of ['noOtherPeople', 'removeUnmatched']) {
+  for (const field of ['noOtherPeople', 'removeUnmatched', 'allowLargeRemoval']) {
     if (config[field] !== undefined && typeof config[field] !== 'boolean') throw new Error(`Invalid ${field}`)
+  }
+  if (config.people !== undefined && (!record(config.people) || !Object.values(config.people).every(x => typeof x === 'string'))) {
+    throw new Error('Invalid people names')
   }
   const gte = bound(config.dateFrom, false)
   const lt = bound(config.dateTo, true)
@@ -42,6 +45,7 @@ export function normaliseRule (config: unknown): Rule {
   const common = {
     description: config.description, personIds, excludePersonIds, logic,
     noOtherPeople: config.noOtherPeople === true, removeUnmatched: config.removeUnmatched === true,
+    allowLargeRemoval: config.allowLargeRemoval === true,
     takenAt: gte || lt ? { gte, lt } : undefined
   } satisfies Omit<Link, 'albumId'>
   if (config.sharedSeries !== undefined) {

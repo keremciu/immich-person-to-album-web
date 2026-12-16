@@ -7,6 +7,8 @@ const { normaliseRule, years } = require('../dist/rules')
 const { ConfigStore, connection } = require('../dist/config')
 const { PersonToAlbum } = require('../dist/function')
 const { editor } = require('../dist/editor')
+const { StatusStore } = require('../dist/status')
+const { inspect } = require('../dist/inspect')
 
 test('capture windows split precisely at new year, with inclusive days and exclusive timestamp ends', () => {
   const config = { personId: 'p', yearlyAlbumName: 'Family {year}', dateFrom: '2023-12-31T23:59:59Z', dateTo: '2024-02-29' }
@@ -34,6 +36,7 @@ test('yearly sync reuses, creates only after all filters, and stays idempotent',
   t.mock.method(global, 'fetch', async (url, opts) => {
     assert.equal(new Headers(opts.headers).get('x-api-key'), 'test-key')
     const { pathname, searchParams } = new URL(url)
+    if (pathname === '/api/people/p/statistics') return Response.json({ assets: 3 })
     if (pathname === '/api/albums' && !opts.body) {
       assert.equal(searchParams.get('isOwned'), 'true')
       return Response.json(albums)
@@ -73,13 +76,15 @@ test('ambiguous generated names never create an album or prune with an incomplet
     const path = new URL(url).pathname
     calls.push(path)
     if (path === '/api/albums') return Response.json([{ id: 'a', albumName: 'Family 2024' }, { id: 'b', albumName: 'Family 2024' }])
+    if (path === '/api/people/p/statistics') return Response.json({ assets: 3 })
+    if (path === '/api/albums/a') return Response.json({ id: 'a', albumName: 'Family 2024', assetCount: 0 })
     return Response.json({ assets: { items: [] } })
   })
   await new PersonToAlbum(connection('http://immich.test', 'test-key')).sync([
     { personId: 'p', yearlyAlbumName: 'Family {year}', dateFrom: '2024-01-01', dateTo: '2024-12-31' },
     { personId: 'p', albumId: 'a', removeUnmatched: true }
   ])
-  assert.deepEqual(calls, ['/api/albums', '/api/search/metadata'])
+  assert.deepEqual(calls, ['/api/people/p/statistics', '/api/albums', '/api/albums/a', '/api/search/metadata'])
 })
 
 function sharedAlbum (id, name, owner, role = 'editor') {
@@ -98,6 +103,8 @@ test('one shared rule follows newly editable years for the selected owner withou
   const calls = []
   t.mock.method(global, 'fetch', async (url, opts) => {
     const path = new URL(url).pathname
+    if (path === '/api/people/p/statistics') return Response.json({ assets: 1 })
+    if (/^\/api\/albums\/[^/]+$/.test(path) && !opts.body) return Response.json(albums.find(x => x.id === path.split('/')[3]))
     if (path === '/api/albums' && !opts.body) {
       calls.push(new URL(url).search)
       return Response.json(albums)
@@ -146,6 +153,8 @@ test('date-limited cleanup respects all rules for an album and only removes owne
   const removals = []
   t.mock.method(global, 'fetch', async (url, opts) => {
     if (url.endsWith('/users/me')) return Response.json({ id: 'me' })
+    if (url.endsWith('/statistics')) return Response.json({ assets: 1 })
+    if (url.endsWith('/albums/album')) return Response.json({ id: 'album', albumName: 'Album', assetCount: 5, shared: false })
     const body = JSON.parse(opts.body)
     if (opts.method === 'DELETE') {
       removals.push(...body.ids)
@@ -177,7 +186,7 @@ test('editor persists independent accounts, never returns keys, and rejects stal
   const dir = mkdtempSync(path.join(tmpdir(), 'album-editor-'))
   const file = path.join(dir, 'config.json')
   const store = new ConfigStore(file, '', true)
-  const server = editor(store, 'test-password', () => {}, () => false)
+  const server = editor(store, 'test-password', () => {}, () => false, new StatusStore())
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(() => {
     server.close()
@@ -210,4 +219,105 @@ test('editor persists independent accounts, never returns keys, and rejects stal
   assert.deepEqual(restored.current.users[0].personLinks, [legacy])
   const inline = new ConfigStore(file, JSON.stringify({ immichServer: 'http://inline.test', users: [] }))
   assert.equal(inline.current.immichServer, 'http://inline.test')
+})
+
+function albumFixture (assetCount, unmatched) {
+  const calls = []
+  const handler = async (url, opts) => {
+    const path = new URL(url).pathname
+    if (path === '/api/users/me') return Response.json({ id: 'me' })
+    if (path === '/api/people/p/statistics') return Response.json({ assets: 50 })
+    if (path === '/api/people/gone/statistics') return Response.json({ message: 'Not found' }, { status: 404 })
+    if (path === '/api/people') return Response.json({ people: [{ id: 'gone', name: 'Old' }, { id: 'back', name: 'Anna' }], hasNextPage: false })
+    if (path === '/api/albums/album') {
+      return Response.json({ id: 'album', albumName: 'Kids', assetCount, startDate: '2020-01-01T00:00:00Z', endDate: '2024-01-01T00:00:00Z', shared: true })
+    }
+    const body = JSON.parse(opts.body)
+    if (opts.method === 'DELETE' || opts.method === 'PUT') {
+      calls.push([opts.method, body.ids])
+      return Response.json(opts.method === 'PUT' ? body.ids.map(id => ({ id, success: true })) : [])
+    }
+    if (body.size === 1) return Response.json({ assets: { items: [{ id: 'exists' }] } })
+    if (body.filter.or) return Response.json({ assets: { items: unmatched.map(id => ({ id, ownerId: 'me' })) } })
+    return Response.json({ assets: { items: [{ id: 'new-photo', ownerId: 'me' }] } })
+  }
+  return { calls, handler }
+}
+
+test('a dry run reports albums and changes nothing; large removals need consent', async t => {
+  const unmatched = Array.from({ length: 15 }, (_, i) => `old-${i}`)
+  const { calls, handler } = albumFixture(20, unmatched)
+  t.mock.method(global, 'fetch', handler)
+  const sync = () => new PersonToAlbum(connection('http://immich.test', 'test-key'))
+  const rule = { personIds: ['p'], albumId: 'album', removeUnmatched: true }
+
+  const [preview] = await sync().sync([rule], { dryRun: true })
+  assert.deepEqual(calls, [])
+  assert.equal(preview.status, 'warning')
+  assert.deepEqual([preview.added, preview.removed], [1, 0])
+  assert.deepEqual(preview.albums[0], {
+    id: 'album', name: 'Kids', assetCount: 20, startDate: '2020-01-01T00:00:00Z', endDate: '2024-01-01T00:00:00Z',
+    shared: true, created: false, added: 1, removed: 0
+  })
+  assert.match(preview.messages[0], /would remove 15 of 20 photos/)
+
+  const [blocked] = await sync().sync([rule])
+  assert.deepEqual(calls, [['PUT', ['new-photo']]])
+  assert.equal(blocked.removed, 0)
+
+  const [allowed] = await sync().sync([{ ...rule, allowLargeRemoval: true }])
+  assert.deepEqual(calls.at(-1), ['DELETE', unmatched])
+  assert.deepEqual([allowed.status, allowed.removed], ['ok', 15])
+})
+
+test('small removals are not held back, and a lost person is reported and re-found by name', async t => {
+  const { calls, handler } = albumFixture(100, ['old'])
+  t.mock.method(global, 'fetch', handler)
+  const options = connection('http://immich.test', 'test-key')
+  const [small] = await new PersonToAlbum(options).sync([{ personIds: ['p'], albumId: 'album', removeUnmatched: true }])
+  assert.equal(small.removed, 1)
+  assert.deepEqual(calls.at(-1), ['DELETE', ['old']])
+
+  const rules = [{ personIds: ['gone'], albumId: 'album', people: { gone: 'Anna' } }]
+  const { results, suggestions } = await inspect(options, rules)
+  assert.deepEqual(results[0].missingPeople, ['gone'])
+  assert.equal(results[0].status, 'warning')
+  assert.match(results[0].messages[0], /^Person "Anna" no longer exists/)
+  assert.deepEqual(suggestions, [{ rule: 0, oldId: 'gone', newId: 'back', name: 'Anna' }])
+  assert.deepEqual((await inspect(options, [{ ...rules[0], people: { gone: 'Nobody' } }])).suggestions, [])
+  assert.throws(() => normaliseRule({ ...rules[0], people: { gone: 1 } }), /people names/)
+})
+
+test('sync results are kept per account and ignored once the rules change', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'album-status-'))
+  const file = path.join(dir, 'status.json')
+  const rules = [{ personIds: ['p'], albumId: 'a' }]
+  const config = { immichServer: 'http://immich.test', users: [{ apiKey: 'k', personLinks: rules }, { apiKey: 'j', personLinks: rules }] }
+  const result = { status: 'ok', added: 2, removed: 0, albums: [], messages: [], missingPeople: [] }
+  const status = new StatusStore(file)
+  status.begin()
+  assert.equal(status.view(config).running, true)
+  status.account(0, rules, [result])
+  status.account(1, rules, [], 'Immich is down')
+  status.finish()
+  const reloaded = new StatusStore(file)
+  assert.deepEqual(reloaded.view(config).accounts, [{ error: undefined, results: [result] }, { error: 'Immich is down', results: [] }])
+  config.users[0].personLinks = [{ personIds: ['p'], albumId: 'b' }]
+  assert.deepEqual(reloaded.view(config).accounts[0], null)
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  unlinkSync(file)
+  rmdirSync(dir)
+})
+
+test('keys without person.statistics or album.read still sync, but never remove without the size check', async t => {
+  const { calls, handler } = albumFixture(20, ['old'])
+  t.mock.method(global, 'fetch', async (url, opts) => {
+    const path = new URL(url).pathname
+    if (path.endsWith('/statistics') || path === '/api/albums/album') return Response.json({ message: 'Forbidden' }, { status: 403 })
+    return handler(url, opts)
+  })
+  const [result] = await new PersonToAlbum(connection('http://immich.test', 'test-key')).sync([{ personIds: ['p'], albumId: 'album', removeUnmatched: true }])
+  assert.deepEqual(calls, [['PUT', ['new-photo']]])
+  assert.deepEqual([result.status, result.added, result.albums[0].name], ['warning', 1, 'album'])
+  assert.match(result.messages[0], /album\.read/)
 })

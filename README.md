@@ -35,7 +35,15 @@ albums for all your users.
 2. Run `docker compose up --build -d`. Open **http://localhost:3000** and sign in as `admin` with that password.
 3. Enter the Immich server URL **as seen from the container** (not `localhost`), an account label, and that user's API key. Click **Load albums and people**.
 4. Add a rule. Pick people and either an existing album or **One album per year**. For example, give it the name `Family {year}` and start date `2021-01-01`.
-5. **Save configuration**, then **Sync saved rules now** or wait for the next scheduled run. Check `docker compose logs` for results. Use **New account** to add another user's key and rules.
+5. Click **Check rules (preview, no changes)** to see what each rule would add or remove and whether anything needs fixing.
+6. **Save configuration**, then **Sync saved rules now** or wait for the next scheduled run. Results appear under each rule. Use **New account** to add another user's key and rules.
+
+### Checking and results
+
+- **Preview:** *Check rules* runs your current, even unsaved, rules against Immich without changing anything. Each rule shows how many photos it would add and remove, and each destination album's current photo count, date range and sharing state. A rule that would create a yearly album says so.
+- **Rule health:** the check, and every sync, reports a person who no longer exists in Immich, a person with no photos, and an album that was deleted or can't be read. Immich creates new person IDs when you re-run facial recognition for all assets, and merging people retires an ID. The editor saves each person's name with the rule, so after such a change it offers a one-click replacement when exactly one person has that name.
+- **Last sync:** the result of the latest run is shown under each rule and kept in `/data/status.json`. Results are hidden for an account once its rules are saved with changes, until the next sync.
+- **Large-removal safety check:** with *Remove my unmatched photos*, a sync that would remove ten or more photos **and** more than half of the album is skipped and reported instead of run. This catches a wrong date or a reset face recognition. Tick *Allow removing more than half of the album* (`allowLargeRemoval`) when you really mean it.
 
 The editor writes `/data/config.json` in a named volume. It survives container replacement; back up the volume and protect it because it contains API keys in plain text. Keys are not sent back to the browser. Rule and schedule changes apply without restarting; a sync already in progress finishes with its original configuration. The cron schedule is shared by all accounts.
 
@@ -122,6 +130,8 @@ For migration to the editor, place your existing JSON at `config.json` in a **wr
 | `excludePersonIds` | No | `[]` | Photos containing any of these people are not added. |
 | `noOtherPeople` | No | `false` | When `true`, photos containing anyone not in `personIds` are not added. |
 | `removeUnmatched` | No | `false` | When `true`, photos that no longer match are removed from the album. See below. |
+| `allowLargeRemoval` | No | `false` | Lets `removeUnmatched` remove ten or more photos that are more than half of the album in one sync. Otherwise that removal is skipped and reported. |
+| `people` | No | | Maps person IDs to the names they had when the editor saved the rule, e.g. `{"ID":"Anna"}`. Only the editor uses it, to find people again after a reset. |
 | `description` | No | | Text shown in the log. |
 
 - The old single `personId` field still works.
@@ -144,6 +154,7 @@ Set `"removeUnmatched": true` on a link to keep its album in sync. This is usefu
 - If a person ID in the album's links has no photos at all (for example, after you merge two people), nothing is
   removed and a warning is logged. Fix the person ID in your config.
 - Photos that only fail the `noOtherPeople` check are not removed.
+- If a sync would remove ten or more photos that are more than half of the album, it is skipped and reported. Set `"allowLargeRemoval": true` to allow it. The check needs the `album.read` permission; without it nothing is removed.
 
 ### Create an API key
 
@@ -153,7 +164,7 @@ Set `"removeUnmatched": true` on a link to keep its album in sync. This is usefu
 4. Go to API Keys
 5. Click **New API Key**
 6. Give it a name
-7. Grant `asset.read` and `albumAsset.create` for syncing. Add `person.read` and `album.read` for editor discovery. Following a shared series needs `album.read` but **not** `album.create`; creating owned yearly albums needs both. Add `albumAsset.delete` and `user.read` if you enable `removeUnmatched`.
+7. Grant `asset.read` and `albumAsset.create` for syncing. Add `person.read` and `album.read` for editor discovery. Add `person.statistics` and `album.read` for the rule health and album details in the previews and results; the sync still works without them, but `removeUnmatched` also needs `album.read`. Following a shared series needs `album.read` but **not** `album.create`; creating owned yearly albums needs both. Add `albumAsset.delete` and `user.read` if you enable `removeUnmatched`.
 8. Click **Create**
 9. Copy the new API key into the editor or your headless configuration.
 

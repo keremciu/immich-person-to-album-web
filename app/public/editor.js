@@ -7,6 +7,7 @@ let index = null
 let library
 let keyVerified = false
 let dirty = false
+let lastStatus
 
 function message (text, error = false) {
   statusLine.textContent = text
@@ -31,9 +32,12 @@ function credentials () {
   return { immichServer: el('server').value, userIndex: index, apiKey: el('key').value }
 }
 
-function choices (select, items, ids) {
+function choices (select, items, ids, names = {}) {
   const options = new Map(items.map(item => [item.id, item.name ? `${item.name} (${item.id.slice(0, 8)})` : `Unnamed (${item.id})`]))
-  for (const id of ids) if (!options.has(id)) options.set(id, `Configured ID: ${id}`)
+  for (const id of ids) {
+    if (options.has(id)) continue
+    options.set(id, names[id] ? `${names[id]} (${library ? 'not in the list' : 'saved'})` : `Configured ID: ${id}`)
+  }
   if (!select.multiple) select.add(new Option('Choose an album', '', false, !ids.length))
   for (const [id, label] of [...options].sort((a, b) => a[1].localeCompare(b[1]))) {
     select.add(new Option(label, id, false, ids.includes(id)))
@@ -57,11 +61,13 @@ function seriesChoices (select, saved) {
   }
 }
 
-function ruleCard (value = {}) {
+function ruleCard (value = {}, saved) {
   const card = el('rule').content.firstElementChild.cloneNode(true)
   const f = name => card.querySelector(`[data-field="${name}"]`)
+  if (saved !== undefined) card.dataset.saved = saved
+  card.dataset.people = JSON.stringify(value.people || {})
   for (const name of ['description', 'dateFrom', 'dateTo', 'yearlyAlbumName']) f(name).value = value[name] || ''
-  for (const name of ['noOtherPeople', 'removeUnmatched']) f(name).checked = value[name] === true
+  for (const name of ['noOtherPeople', 'removeUnmatched', 'allowLargeRemoval']) f(name).checked = value[name] === true
   f('logic').value = value.logic || 'OR'
   f('mode').value = value.sharedSeries !== undefined ? 'shared' : value.yearlyAlbumName !== undefined ? 'years' : 'album'
   function mode () {
@@ -73,8 +79,12 @@ function ruleCard (value = {}) {
   f('mode').onchange = mode
   choices(f('albumId'), library?.albums || [], value.albumId ? [value.albumId] : [])
   seriesChoices(f('sharedSeries'), value.sharedSeries)
-  choices(f('personIds'), library?.people || [], value.personIds || (value.personId ? [value.personId] : []))
-  choices(f('excludePersonIds'), library?.people || [], value.excludePersonIds || [])
+  const names = value.people || {}
+  choices(f('personIds'), library?.people || [], value.personIds || (value.personId ? [value.personId] : []), names)
+  choices(f('excludePersonIds'), library?.people || [], value.excludePersonIds || [], names)
+  const removal = () => { f('allowLargeRemovalLabel').hidden = !f('removeUnmatched').checked }
+  removal()
+  f('removeUnmatched').onchange = removal
   f('remove').onclick = () => { card.remove(); dirty = true }
   el('rules').append(card)
 }
@@ -84,13 +94,17 @@ function readRules () {
     const f = name => card.querySelector(`[data-field="${name}"]`)
     const ids = name => [...f(name).selectedOptions].map(o => o.value)
     const mode = f('mode').value
+    const known = new Map([...(library?.people || []).map(p => [p.id, p.name]), ...Object.entries(JSON.parse(card.dataset.people))])
+    const selected = [...ids('personIds'), ...ids('excludePersonIds')]
+    const people = Object.fromEntries(selected.filter(id => known.get(id)).map(id => [id, known.get(id)]))
     const destination = mode === 'shared' ? { sharedSeries: JSON.parse(f('sharedSeries').value || 'null') }
       : mode === 'years' ? { yearlyAlbumName: f('yearlyAlbumName').value } : { albumId: f('albumId').value }
     return {
       ...destination,
       description: f('description').value || undefined, dateFrom: f('dateFrom').value || undefined,
       dateTo: f('dateTo').value || undefined, personIds: ids('personIds'), excludePersonIds: ids('excludePersonIds'),
-      logic: f('logic').value, noOtherPeople: f('noOtherPeople').checked, removeUnmatched: f('removeUnmatched').checked
+      logic: f('logic').value, noOtherPeople: f('noOtherPeople').checked, removeUnmatched: f('removeUnmatched').checked,
+      allowLargeRemoval: f('removeUnmatched').checked && f('allowLargeRemoval').checked, people
     }
   })
 }
@@ -108,8 +122,80 @@ function show (selected) {
   el('key').placeholder = user ? 'Saved key (enter a new key to replace)' : 'Paste API key'
   el('schedule').value = config.schedule
   el('rules').replaceChildren()
-  for (const rule of user?.personLinks || []) ruleCard(rule)
+  ;(user?.personLinks || []).forEach((rule, i) => ruleCard(rule, i))
   dirty = false
+  renderLastRuns()
+}
+
+function describe (album, dry) {
+  const range = album.startDate && album.endDate ? `, ${album.startDate.slice(0, 10)} to ${album.endDate.slice(0, 10)}` : ''
+  const state = album.created ? (dry ? 'new album, will be created' : 'new album, created')
+    : `${album.assetCount} photo${album.assetCount === 1 ? '' : 's'}${range}${album.shared ? ', shared' : ''}`
+  return `${album.name} (${state}): ${dry ? 'would add' : 'added'} ${album.added}, ${dry ? 'remove' : 'removed'} ${album.removed}`
+}
+
+function renderResult (box, result, dry, fixes = [], apply) {
+  box.replaceChildren()
+  box.hidden = !result
+  if (!result) return
+  box.className = `result ${result.status}`
+  const heading = document.createElement('p')
+  heading.textContent = (dry ? 'Preview: ' : 'Last sync: ') + (result.status === 'error' ? 'failed' : dry
+    ? `would add ${result.added} and remove ${result.removed} photos` : `added ${result.added} and removed ${result.removed} photos`)
+  const list = document.createElement('ul')
+  for (const album of result.albums) list.append(Object.assign(document.createElement('li'), { textContent: describe(album, dry) }))
+  for (const text of result.messages) {
+    const item = Object.assign(document.createElement('li'), { textContent: text })
+    for (const fix of fixes.filter(x => text.startsWith(`Person "${x.name}"`))) {
+      const button = Object.assign(document.createElement('button'), { textContent: `Use ${fix.name} (${fix.newId.slice(0, 8)})` })
+      button.onclick = () => { apply(fix); item.remove() }
+      item.append(button)
+    }
+    list.append(item)
+  }
+  box.append(heading, list)
+}
+
+function applyFix (card, fix) {
+  const f = name => card.querySelector(`[data-field="${name}"]`)
+  const people = { ...JSON.parse(card.dataset.people), [fix.newId]: fix.name }
+  card.dataset.people = JSON.stringify(people)
+  for (const name of ['personIds', 'excludePersonIds']) {
+    const old = [...f(name).options].find(o => o.value === fix.oldId && o.selected)
+    if (!old) continue
+    old.remove()
+    const option = [...f(name).options].find(o => o.value === fix.newId) || f(name).appendChild(new Option(`${fix.name} (${fix.newId.slice(0, 8)})`, fix.newId))
+    option.selected = true
+  }
+  dirty = true
+  message('Replaced the missing person. Save the configuration to keep the change.')
+}
+
+function renderLastRuns () {
+  const account = index === null ? undefined : lastStatus?.accounts[index]
+  for (const card of el('rules').children) {
+    renderResult(card.querySelector('[data-field="lastRun"]'), account?.results[card.dataset.saved], false)
+  }
+  const time = lastStatus?.finishedAt || lastStatus?.startedAt
+  const when = time ? new Date(time).toLocaleString() : ''
+  const text = lastStatus?.running ? 'A sync is running. Results appear under each rule when it finishes.'
+    : !time ? 'No sync has run yet.'
+      : `Last sync: ${when}.` + (lastStatus.error ? ` ${lastStatus.error}` : '') + (account?.error ? ` This account failed: ${account.error}` : '') +
+        (account === null && index !== null && !lastStatus.error ? ' These rules have not been synced since they were saved.' : '')
+  el('lastSync').textContent = text
+}
+
+async function refreshStatus () {
+  lastStatus = await request('status')
+  renderLastRuns()
+}
+
+async function watch () {
+  for (;;) {
+    await refreshStatus()
+    if (!lastStatus.running) return
+    await new Promise(resolve => setTimeout(resolve, 3000))
+  }
 }
 
 el('editor').oninput = event => {
@@ -127,13 +213,27 @@ el('account').onchange = () => {
 }
 el('discover').onclick = () => busy(async () => {
   const rules = readRules()
+  const saved = [...el('rules').children].map(card => card.dataset.saved)
   library = await request('catalog', credentials())
   keyVerified = true
   el('rules').replaceChildren()
-  rules.forEach(ruleCard)
+  rules.forEach((rule, i) => ruleCard(rule, saved[i]))
+  renderLastRuns()
   message(`Loaded ${library.albums.length} albums and ${library.people.length} people.`)
 })
 el('add').onclick = () => { ruleCard(); dirty = true }
+el('inspect').onclick = () => busy(async () => {
+  if ((index === null || el('key').value) && !keyVerified) throw new Error('Load albums and people to verify this connection before checking.')
+  const rules = readRules()
+  if (!rules.length) throw new Error('Add a rule to check.')
+  message('Checking the rules against Immich. Large libraries can take a while...')
+  const { results, suggestions } = await request('inspect', { ...credentials(), personLinks: rules })
+  ;[...el('rules').children].forEach((card, i) => renderResult(
+    card.querySelector('[data-field="preview"]'), results[i], true, suggestions.filter(x => x.rule === i), fix => applyFix(card, fix)
+  ))
+  const problems = results.filter(x => x.status !== 'ok').length
+  message(`Checked ${results.length} rule${results.length === 1 ? '' : 's'} without changing anything. ` + (problems ? `${problems} need attention.` : 'No problems found.'))
+})
 el('save').onclick = () => busy(async () => {
   if ((index === null || el('key').value) && !keyVerified) throw new Error('Load albums and people to verify this connection before saving.')
   const result = await request('account', {
@@ -146,10 +246,12 @@ el('save').onclick = () => busy(async () => {
 el('run').onclick = () => busy(async () => {
   if (dirty) throw new Error('Save your changes before starting a sync.')
   const result = await request('run', {})
-  message(result.started ? 'Sync started. See the container logs for results.' : 'A sync is already running.')
+  message(result.started ? 'Sync started. Results appear under each rule.' : 'A sync is already running.')
+  watch().catch(error => message(error.message, true))
 })
 busy(async () => {
   config = await request('config')
   show(config.users.length ? 0 : null)
   message(config.users.length ? 'Choose an account to edit its rules.' : 'Connect an Immich account to get started.')
+  watch().catch(error => message(error.message, true))
 })

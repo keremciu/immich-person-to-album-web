@@ -2,10 +2,12 @@ import { timingSafeEqual, createHash } from 'crypto'
 import { readFileSync } from 'fs'
 import { createServer, IncomingMessage } from 'http'
 import path from 'path'
-import { getAllAlbums, getAllPeople } from '@immich/sdk'
+import { getAllAlbums } from '@immich/sdk'
 import { ConfigStore, connection } from './config'
 import { record } from './rules'
 import { sharedYearlyAlbums } from './shared-series'
+import { allPeople, inspect } from './inspect'
+import { StatusStore } from './status'
 
 async function body (req: IncomingMessage) {
   if (req.headers['content-type'] !== 'application/json' || req.headers['x-config-editor'] !== '1') {
@@ -29,12 +31,7 @@ async function catalog (options: ReturnType<typeof connection>) {
     getAllAlbums({ isOwned: true }, options), getAllAlbums({ isOwned: false }, options)
   ])
   const albums = [...owned, ...shared]
-  const people = []
-  for (let page = 1; ; page++) {
-    const result = await getAllPeople({ page, size: 100 }, options)
-    people.push(...result.people.map(p => ({ id: p.id, name: p.name })))
-    if (!result.hasNextPage) break
-  }
+  const people = await allPeople(options)
   const series = new Map<string, { ownerId: string; ownerName: string; template: string; example: string }>()
   for (const { ownerId, ownerName, template, name } of sharedYearlyAlbums(shared)) {
     series.set(JSON.stringify([ownerId, template]), { ownerId, ownerName, template, example: name })
@@ -42,7 +39,7 @@ async function catalog (options: ReturnType<typeof connection>) {
   return { albums: albums.map(a => ({ id: a.id, name: a.albumName })), people, sharedSeries: [...series.values()] }
 }
 
-export function editor (store: ConfigStore, password: string, saved: () => void, run: () => boolean) {
+export function editor (store: ConfigStore, password: string, saved: () => void, run: () => boolean, status: StatusStore) {
   const hash = (text: string) => createHash('sha256').update(text).digest()
   const auth = hash('Basic ' + Buffer.from('admin:' + password).toString('base64'))
   const assets = new Map([
@@ -73,6 +70,17 @@ export function editor (store: ConfigStore, password: string, saved: () => void,
         } catch (e) {
           const status = record(e) && typeof e.status === 'number' ? ` (HTTP ${e.status})` : ''
           res.writeHead(502).end(JSON.stringify({ error: `Cannot load albums and people from Immich${status}. Check the URL, API key and permissions.` }))
+        }
+      } else if (req.method === 'GET' && route === '/api/status') {
+        res.end(JSON.stringify(status.view(store.current)))
+      } else if (req.method === 'POST' && route === '/api/inspect') {
+        const input = await body(req)
+        const { server, key } = store.credentials(input)
+        try {
+          res.end(JSON.stringify(await inspect(connection(server, key), input.personLinks)))
+        } catch (e) {
+          const code = record(e) && typeof e.status === 'number' ? ` (HTTP ${e.status})` : ''
+          res.writeHead(502).end(JSON.stringify({ error: `Cannot check the rules against Immich${code}. Check the URL, API key and permissions.` }))
         }
       } else if (req.method === 'POST' && route === '/api/account') {
         const index = store.saveAccount(await body(req))

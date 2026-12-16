@@ -21,3 +21,11 @@ button { cursor: pointer; }
 #save { background: var(--accent); color: light-dark(white, #132322); }
 #status { padding: .65rem 1rem; border-left: .25rem solid var(--accent); }
 #status.error { border-color: #da653a; }
+
+.result { margin-top: 1rem; padding: .5rem .9rem; border-left: 4px solid var(--accent); background: light-dark(#f1f5f4, #2a3835); }
+.result[hidden] { display: none; }
+.result.warning { border-color: #d19a2a; }
+.result.error { border-color: #da653a; }
+.result p, .result ul { margin: .35rem 0; }
+.result ul { padding-left: 1.2rem; }
+.result button { margin-left: .5rem; }

@@ -1,11 +1,14 @@
-import { Link, LinkConfig, Rule } from './types'
+import { AlbumOutcome, Link, LinkConfig, Rule, RuleResult } from './types'
 import { normaliseRule, years } from './rules'
 import { sharedLinks, sharedYearlyAlbums } from './shared-series'
 import {
   addAssetsToAlbum,
+  AlbumResponseDto,
   createAlbum,
+  getAlbumInfo,
   getAllAlbums,
   getMyUser,
+  getPersonStatistics,
   IdsFilter,
   removeAssetFromAlbum,
   SearchFilter,
@@ -16,6 +19,9 @@ import {
 /** Maximum number of assets in one search page, and in one add-to-album request */
 const PAGE_SIZE = 1000
 
+/** A removal smaller than this is never held back */
+const GUARDED_REMOVAL_MIN = 10
+
 /** The only asset fields the sync reads. Keeping just these bounds memory on large libraries. */
 interface FoundAsset {
   id: string;
@@ -23,30 +29,64 @@ interface FoundAsset {
   people?: { id: string }[];
 }
 
+function outcome (album: AlbumResponseDto, created = false): AlbumOutcome {
+  return {
+    id: album.id, name: album.albumName, assetCount: album.assetCount, startDate: album.startDate, endDate: album.endDate,
+    shared: album.shared, created, added: 0, removed: 0
+  }
+}
+
+/** Display data for an album whose details the API key may not read */
+function unknownAlbum (id: string): AlbumOutcome {
+  return { id, name: id, assetCount: 0, shared: false, created: false, added: 0, removed: 0 }
+}
+
+function denied (e: unknown) {
+  return status(e) === 401 || status(e) === 403
+}
+
+function status (e: unknown) {
+  return typeof e === 'object' && e !== null && 'status' in e ? (e as { status: unknown }).status : undefined
+}
+
 export class PersonToAlbum {
+  private readonly albums = new Map<string, AlbumResponseDto | undefined>()
+  private readonly peopleAssets = new Map<string, number | null | undefined>()
+
   constructor (private readonly options: { baseUrl: string; headers: { 'x-api-key': string }; redirect: 'error' }) {}
 
-  async sync (configs: LinkConfig[]) {
-    const resolved: Link[] = []
+  /**
+   * Run every rule of one user.
+   *
+   * With `dryRun` nothing is created, added or removed; the result shows what a real sync would do.
+   *
+   * @returns One result for each rule, in the order of `configs`
+   */
+  async sync (configs: LinkConfig[], { dryRun = false } = {}): Promise<RuleResult[]> {
+    const results: RuleResult[] = configs.map(() => ({ status: 'ok', added: 0, removed: 0, albums: [], messages: [], missingPeople: [] }))
+    const resolved: { link: Link; rule: number }[] = []
     let incomplete = false
-    let owned: Awaited<ReturnType<typeof getAllAlbums>> | undefined
+    let owned: AlbumResponseDto[] | undefined
     let shared: ReturnType<typeof sharedYearlyAlbums> | undefined
-    for (const config of configs) {
+    for (const [index, config] of configs.entries()) {
+      const result = results[index]
       try {
         const rule = normaliseRule(config)
-        if (rule.description) console.log(`=== ${rule.description} ===`)
+        if (!dryRun && rule.description) console.log(`=== ${rule.description} ===`)
+        await this.checkPeople(rule, config.people, result)
         if (!('yearlyAlbumName' in rule)) {
           let links: Link[]
           if ('sharedSeries' in rule) {
             shared ??= sharedYearlyAlbums(await getAllAlbums({ isOwned: false }, this.options))
             links = sharedLinks(rule, shared)
-            if (!links.length) console.log(` - No editable shared albums in range for "${rule.sharedSeries.template}" from the selected owner`)
+            if (!links.length) result.messages.push(`No editable shared albums in range for "${rule.sharedSeries.template}" from the selected owner`)
           } else {
             links = [rule]
           }
           for (const link of links) {
-            resolved.push(link)
-            await this.add(link.albumId, await this.matchingIds(link, link.albumId))
+            resolved.push({ link, rule: index })
+            const album = await this.album(link.albumId)
+            await this.deliver(result, album ? outcome(album) : unknownAlbum(link.albumId), await this.matchingIds(link, link.albumId), dryRun)
           }
           continue
         }
@@ -57,22 +97,95 @@ export class PersonToAlbum {
           let album = matches[0]
           const scoped = { ...rule, takenAt }
           const ids = await this.matchingIds(scoped, album?.id)
+          let created = false
           if (!album) {
             if (!ids.length) continue
+            if (dryRun) {
+              result.albums.push({ name, assetCount: 0, shared: false, created: true, added: ids.length, removed: 0 })
+              result.added += ids.length
+              continue
+            }
             album = await createAlbum({ createAlbumDto: { albumName: name } }, this.options)
             owned.push(album)
+            created = true
           }
-          resolved.push({ ...scoped, albumId: album.id })
-          await this.add(album.id, ids)
+          this.albums.set(album.id, album)
+          resolved.push({ link: { ...scoped, albumId: album.id }, rule: index })
+          await this.deliver(result, outcome(album, created), ids, dryRun)
         }
       } catch (e) {
         incomplete = true
-        console.error('Rule failed:', e instanceof Error ? e.message : 'Immich request failed')
+        const message = e instanceof Error ? e.message : 'Immich request failed'
+        result.status = 'error'
+        result.messages.push(message)
+        console.error('Rule failed:', message)
       }
     }
     // An unresolved yearly rule could share a destination with any other rule of this user.
-    if (incomplete) console.warn('Skipping unmatched removal for this user because a rule failed.')
-    else await this.removeUnmatched(resolved)
+    if (incomplete) {
+      console.warn('Skipping unmatched removal for this user because a rule failed.')
+      for (const result of results) {
+        if (result.status !== 'error') result.messages.push('Unmatched photos were not removed because another rule failed.')
+      }
+    } else {
+      await this.removeUnmatched(resolved, results, dryRun)
+    }
+    for (const result of results) {
+      if (result.status === 'ok' && result.messages.length) result.status = 'warning'
+    }
+    return results
+  }
+
+  /** Get an album from Immich once per sync. Without the `album.read` permission this is undefined. */
+  private async album (id: string) {
+    if (!this.albums.has(id)) {
+      try {
+        this.albums.set(id, await getAlbumInfo({ id }, this.options))
+      } catch (e) {
+        if (status(e) === 400 || status(e) === 404) throw new Error(`Album ${id} was not found or is not accessible`)
+        if (!denied(e)) throw e
+        this.albums.set(id, undefined)
+      }
+    }
+    return this.albums.get(id)
+  }
+
+  private async deliver (result: RuleResult, album: AlbumOutcome, ids: string[], dryRun: boolean) {
+    if (!dryRun) await this.add(album.id as string, ids)
+    album.added = ids.length
+    result.added += ids.length
+    result.albums.push(album)
+  }
+
+  /**
+   * The number of assets of a person, or null when Immich does not have the person.
+   * A person disappears when people are merged or face recognition is reset.
+   * Without the `person.statistics` permission this is undefined.
+   */
+  private async personAssets (id: string) {
+    if (!this.peopleAssets.has(id)) {
+      try {
+        this.peopleAssets.set(id, (await getPersonStatistics({ id }, this.options)).assets)
+      } catch (e) {
+        if (denied(e)) this.peopleAssets.set(id, undefined)
+        else if (status(e) === 400 || status(e) === 404) this.peopleAssets.set(id, null)
+        else throw e
+      }
+    }
+    return this.peopleAssets.get(id)
+  }
+
+  private async checkPeople (rule: Rule, names: Record<string, string> | undefined, result: RuleResult) {
+    for (const id of new Set([...rule.personIds, ...rule.excludePersonIds])) {
+      const assets = await this.personAssets(id)
+      const label = names?.[id] ? `"${names[id]}"` : id
+      if (assets === null) {
+        result.missingPeople.push(id)
+        result.messages.push(`Person ${label} no longer exists in Immich. They were merged, or face recognition was reset. Choose the person again.`)
+      } else if (assets === 0 && rule.personIds.includes(id)) {
+        result.messages.push(`Person ${label} has no photos right now.`)
+      }
+    }
   }
 
   private async matchingIds (link: Rule, albumId?: string) {
@@ -119,19 +232,23 @@ export class PersonToAlbum {
    * Remove the assets that match none of the links of an album. Only the albums that have
    * a link with `removeUnmatched` are processed.
    *
-   * @param configs - All the links of one user
+   * @param resolved - All the links of one user, with the index of the rule that made each link
    */
-  async removeUnmatched (configs: Link[]) {
-    const albumIds = new Set(configs.filter(x => x.removeUnmatched === true).map(x => x.albumId))
+  async removeUnmatched (resolved: { link: Link; rule: number }[], results: RuleResult[], dryRun = false) {
+    const albumIds = new Set(resolved.filter(x => x.link.removeUnmatched === true).map(x => x.link.albumId))
     if (!albumIds.size) return
     // Other users can add assets to a shared album. Those assets are never removed.
     const userId = (await getMyUser(this.options)).id
 
     for (const albumId of albumIds) {
-      console.log(`Removing unmatched assets from album ${albumId}`)
+      const entries = resolved.filter(x => x.link.albumId === albumId)
+      const links = entries.map(x => x.link)
+      const involved = [...new Set(entries.map(x => x.rule))].map(rule => results[rule])
+      const note = (text: string) => {
+        for (const result of involved) result.messages.push(text)
+      }
+      if (!dryRun) console.log(`Removing unmatched assets from album ${albumId}`)
       try {
-        const links = configs.filter(x => x.albumId === albumId)
-
         /*
         A person ID stops matching when the person is merged or face recognition is reset.
         The album would then lose all the photos of that person, so do nothing instead.
@@ -139,6 +256,7 @@ export class PersonToAlbum {
         const missing = await this.findPeopleWithNoAssets(links.flatMap(x => x.personIds))
         if (missing.length) {
           console.log(` - Skipped: no assets found for people ${missing.join(', ')}. Check the person IDs.`)
+          note(`Removal skipped: no photos found for people ${missing.join(', ')}. Check the people in this rule.`)
           continue
         }
 
@@ -152,18 +270,42 @@ export class PersonToAlbum {
         }
         ids = ids ?? []
 
-        for (let i = 0; i < ids.length; i += PAGE_SIZE) {
-          await removeAssetFromAlbum({
-            id: albumId,
-            bulkIdsDto: { ids: ids.slice(i, i + PAGE_SIZE) }
-          }, this.options)
+        // A wrong date, person or rule edit would otherwise empty an album in one run
+        const album = await this.album(albumId)
+        if (!album) {
+          note('Removal skipped: the API key needs the album.read permission so the sync can check how much it removes.')
+          continue
         }
-        console.log(` - Removed ${ids.length} assets`)
+        if (ids.length >= GUARDED_REMOVAL_MIN && ids.length > album.assetCount / 2 && !links.some(x => x.allowLargeRemoval)) {
+          console.log(` - Skipped: removing ${ids.length} of ${album.assetCount} assets needs "allowLargeRemoval".`)
+          note(`Removal skipped: it would remove ${ids.length} of ${album.assetCount} photos from "${album.albumName}". If that is intended, enable "Allow removing more than half of the album".`)
+          continue
+        }
+
+        if (!dryRun) {
+          for (let i = 0; i < ids.length; i += PAGE_SIZE) {
+            await removeAssetFromAlbum({
+              id: albumId,
+              bulkIdsDto: { ids: ids.slice(i, i + PAGE_SIZE) }
+            }, this.options)
+          }
+          console.log(` - Removed ${ids.length} assets`)
+        }
+        for (const result of involved) {
+          const entry = result.albums.find(x => x.id === albumId)
+          if (entry) {
+            entry.removed = ids.length
+            result.removed += ids.length
+          }
+        }
       } catch (e) {
-        console.log(e)
+        const message = e instanceof Error ? e.message : 'Immich request failed'
+        console.error('Removal failed:', message)
+        for (const result of involved) result.status = 'error'
+        note(`Removal failed: ${message}`)
       }
     }
-    console.log()
+    if (!dryRun) console.log()
   }
 
   /**

@@ -24,9 +24,11 @@
       <button id="discover">Load albums and people</button>
     </section>
     <section><h2>Person rules</h2><p>Load the library to pick people and albums by name. Create multiple rules to combine matches.</p>
-      <div id="rules"></div><button id="add">+ Add rule</button>
+      <div id="rules"></div>
+      <div class="actions"><button id="add">+ Add rule</button><button id="inspect">Check rules (preview, no changes)</button></div>
     </section>
     <section><h2>Sync</h2>
+      <p id="lastSync">Loading the last sync...</p>
       <label>Instance schedule (cron)<input id="schedule"></label>
       <div class="actions"><button id="save">Save configuration</button><button id="run">Sync saved rules now</button></div>
     </section>
@@ -54,6 +56,9 @@
     <label>Match<select data-field="logic"><option value="OR">Any included person</option><option value="AND">All included people</option></select></label>
     <label class="check"><input type="checkbox" data-field="noOtherPeople"> Nobody else in the photo</label>
     <label class="check"><input type="checkbox" data-field="removeUnmatched"> Remove my unmatched photos from this album, including manually added photos</label>
+    <label class="check" data-field="allowLargeRemovalLabel"><input type="checkbox" data-field="allowLargeRemoval"> Allow removing more than half of the album in one sync (otherwise such a removal is skipped as a safety check)</label>
+    <div class="result" data-field="preview" hidden></div>
+    <div class="result" data-field="lastRun" hidden></div>
   </article>
 </template>
 </body>
