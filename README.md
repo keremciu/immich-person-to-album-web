@@ -43,7 +43,7 @@ albums for all your users.
 - **Preview:** *Check rules* runs your current, even unsaved, rules against Immich without changing anything. Each rule shows how many photos it would add and remove, and each destination album's current photo count, date range and sharing state. A rule that would create a yearly album says so.
 - **Rule health:** the check, and every sync, reports a person who no longer exists in Immich, a person with no photos, and an album that was deleted or can't be read. Immich creates new person IDs when you re-run facial recognition for all assets, and merging people retires an ID. The editor saves each person's name with the rule, so after such a change it offers a one-click replacement when exactly one person has that name.
 - **Last sync:** the result of the latest run is shown under each rule and kept in `/data/status.json`. Results are hidden for an account once its rules are saved with changes, until the next sync.
-- **Large-removal safety check:** with *Remove my unmatched photos*, a sync that would remove ten or more photos **and** more than half of the album is skipped and reported instead of run. This catches a wrong date or a reset face recognition. Tick *Allow removing more than half of the album* (`allowLargeRemoval`) when you really mean it.
+- **Large-removal safety check:** with *Remove my unmatched photos*, a sync that would remove ten or more photos **and** more than half of the album is skipped and reported instead of run. This catches a wrong date or a reset face recognition. Tick *Allow removing more than half of the album* when you really mean it.
 
 The editor writes `/data/config.json` in a named volume. It survives container replacement; back up the volume and protect it because it contains API keys in plain text. Keys are not sent back to the browser. Rule and schedule changes apply without restarting; a sync already in progress finishes with its original configuration. The cron schedule is shared by all accounts.
 
@@ -75,36 +75,17 @@ The picker recognizes names containing exactly one four-digit number (not part o
 
 This project is configured only through the editor. To import an existing `config.json`, put it in the `/data` volume (the container's `node` user, UID 1000, needs write access; do not use a single-file bind mount, because the editor saves by renaming a new file into place). The editor then shows its accounts and rules. The old `CONFIG` environment variable and a read-only `config.json` mount are not supported; for a JSON-only setup use [the original project](https://github.com/alangrainger/immich-person-to-album).
 
-### Rule options (saved format)
+### How rules behave
 
-The editor stores each rule in `/data/config.json` with these fields. You normally don't need to edit them by hand.
-
-| Field | Required | Default | Meaning |
-|---|---|---|---|
-| `albumId` | Unless yearly | | The existing album to add photos to. |
-| `yearlyAlbumName` | Instead of `albumId` | | Name template containing `{year}`, e.g. `Family {year}`. Requires `dateFrom`. |
-| `sharedSeries` | Instead of `albumId` or `yearlyAlbumName` | | Follow editable shared albums, e.g. `{"ownerId":"OWNER_ID","template":"Family {year}"}`. The editor fills in both values. |
-| `dateFrom` | Only for `yearlyAlbumName` | | Inclusive start of the Immich capture-time (`takenAt`) range, in UTC. Optional for existing albums and shared series. |
-| `dateTo` | No | | Inclusive calendar day (`YYYY-MM-DD`), or **exclusive** exact UTC timestamp (e.g. `2025-01-01T12:00:00Z`). |
-| `personIds` | Yes | | A list of one or more person IDs. |
-| `logic` | With 2+ people | | `AND` needs every person in the photo. `OR` needs at least one of them. Required when `personIds` has more than one person. |
-| `excludePersonIds` | No | `[]` | Photos containing any of these people are not added. |
-| `noOtherPeople` | No | `false` | When `true`, photos containing anyone not in `personIds` are not added. |
-| `removeUnmatched` | No | `false` | When `true`, photos that no longer match are removed from the album. See below. |
-| `allowLargeRemoval` | No | `false` | Lets `removeUnmatched` remove ten or more photos that are more than half of the album in one sync. Otherwise that removal is skipped and reported. |
-| `people` | No | | Maps person IDs to the names they had when the editor saved the rule, e.g. `{"ID":"Anna"}`. Only the editor uses it, to find people again after a reset. |
-| `description` | No | | Text shown in the log. |
-
-- The old single `personId` field still works.
-- You can point two links at the same album to combine different rules.
-- `noOtherPeople` only counts faces that have been assigned to a person. Unnamed faces and hidden people do not block a photo.
-- Photos are only ever added to an album, never removed, unless you set `removeUnmatched`.
-- Either date bound can be omitted for an existing album. For all of 2024, use `2024-01-01` through `2024-12-31`. Dates filter when the asset was taken, not when it was uploaded.
-- An owned yearly rule (`yearlyAlbumName`) splits the selected range at January 1 UTC. Leave the end blank to include new years automatically. Only years with matches create an album. Each run reuses a **unique, exactly named album owned by that account**; shared-with-me albums are not adopted. Duplicate owned names are reported instead of guessing. A rename or template change can cause a new album to be created; old albums are not renamed or deleted.
+- Photos are only ever added to an album, never removed, unless you tick *Remove my unmatched photos* (see below).
+- You can create two rules for the same album to combine different people or date ranges.
+- Dates filter when the photo was **taken**, not when it was uploaded.
+- *Nobody else in the photo* only counts faces that Immich has assigned to a person. Unassigned faces and hidden people do not block a photo.
+- **One album per year** splits the date range at January 1 UTC. Leave the end date blank to include new years automatically. Only years with matching photos create an album. Each run reuses a **unique, exactly named album owned by that account**; albums shared with you are not adopted, and duplicate names are reported instead of guessing. If you rename the template, a new album is created; old albums are never renamed or deleted.
 
 ### Removing photos that no longer match
 
-Tick *Remove my unmatched photos from this album* (`removeUnmatched`) on a rule to keep its album in sync. This is useful after you fix a wrongly tagged face.
+Tick *Remove my unmatched photos from this album* on a rule to keep its album in sync. This is useful after you fix a wrongly tagged face.
 
 - The API key also needs the `albumAsset.delete` and `user.read` permissions. `user.read` is used to find out which
   user the API key belongs to, so that photos added to the album by other users are left alone.
@@ -115,7 +96,7 @@ Tick *Remove my unmatched photos from this album* (`removeUnmatched`) on a rule 
 - If a person ID in the album's links has no photos at all (for example, after you merge two people), nothing is
   removed and a warning is logged. Choose the person again in the editor.
 - Photos that only fail the `noOtherPeople` check are not removed.
-- If a sync would remove ten or more photos that are more than half of the album, it is skipped and reported. Tick *Allow removing more than half of the album* (`allowLargeRemoval`) to allow it. The check needs the `album.read` permission; without it nothing is removed.
+- If a sync would remove ten or more photos that are more than half of the album, it is skipped and reported. Tick *Allow removing more than half of the album* to allow it. The check needs the `album.read` permission; without it nothing is removed.
 
 ### Create an API key
 
@@ -125,23 +106,13 @@ Tick *Remove my unmatched photos from this album* (`removeUnmatched`) on a rule 
 4. Go to API Keys
 5. Click **New API Key**
 6. Give it a name
-7. Grant `asset.read` and `albumAsset.create` for syncing. Add `person.read` and `album.read` for editor discovery. Add `person.statistics` and `album.read` for the rule health and album details in the previews and results; the sync still works without them, but `removeUnmatched` also needs `album.read`. Following a shared series needs `album.read` but **not** `album.create`; creating owned yearly albums needs both. Add `albumAsset.delete` and `user.read` if you enable `removeUnmatched`.
+7. Grant `asset.read` and `albumAsset.create` for syncing. Add `person.read` and `album.read` for editor discovery. Add `person.statistics` and `album.read` for the rule health and album details in the previews and results; the sync still works without them, but removing unmatched photos also needs `album.read`. Following a shared series needs `album.read` but **not** `album.create`; creating owned yearly albums needs both. Add `albumAsset.delete` and `user.read` if you tick *Remove my unmatched photos*.
 8. Click **Create**
 9. Copy the new API key into the editor.
 
-### Get your person and album IDs
+### People without a name
 
-Person IDs: 
-
-- Immich → Explore → People → Click person → Copy ID from URL
-- Example URL: http://your-server/people/f3437c84-83f9-4e84-9640-0dcd12efd08e
-- Person ID: f3437c84-83f9-4e84-9640-0dcd12efd08e
-
-Album IDs:
-
-- Immich → Albums → Click album → Copy ID from URL
-- Example URL: http://your-server/albums/ff85e8c5-32e6-49e0-a0ad-e4dd7ef66bce
-- Album ID: ff85e8c5-32e6-49e0-a0ad-e4dd7ef66bce
+Faces you haven't named in Immich appear in the editor as `Unnamed (<id>)`. To work out who one is, open that person in Immich (Explore → People → click the face) and compare the ID at the end of the URL, `/people/<id>`. Naming the person in Immich first is easier.
 
 ## Troubleshooting
 
