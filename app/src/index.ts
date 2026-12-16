@@ -6,9 +6,9 @@ import { editor } from './editor'
 import { StatusStore } from './status'
 
 const password = process.env.CONFIG_UI_PASSWORD
-if (password && process.env.CONFIG) throw new Error('Choose either inline CONFIG or the writable configuration editor, not both')
-const store = new ConfigStore(undefined, process.env.CONFIG, Boolean(password))
-const status = new StatusStore(process.env.CONFIG ? undefined : path.join(path.dirname(store.file), 'status.json'))
+if (!password) throw new Error('Set CONFIG_UI_PASSWORD to a strong password to protect the configuration editor')
+const store = new ConfigStore()
+const status = new StatusStore(path.join(path.dirname(store.file), 'status.json'))
 
 async function sync () {
   const config = store.current
@@ -58,9 +58,7 @@ function schedule () {
   activeSchedule = expression
 }
 
-if (password) {
-  editor(store, password, schedule, run, status).listen(3000, () => console.log('Configuration editor listening on port 3000'))
-}
+editor(store, password, schedule, run, status).listen(3000, () => console.log('Configuration editor listening on port 3000'))
 process.on('SIGTERM', () => process.exit(0))
 schedule()
 run()

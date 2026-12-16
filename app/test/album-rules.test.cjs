@@ -185,7 +185,7 @@ test('date-limited cleanup respects all rules for an album and only removes owne
 test('editor persists independent accounts, never returns keys, and rejects stale or invalid edits', async t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'album-editor-'))
   const file = path.join(dir, 'config.json')
-  const store = new ConfigStore(file, '', true)
+  const store = new ConfigStore(file)
   const server = editor(store, 'test-password', () => {}, () => false, new StatusStore())
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(() => {
@@ -214,11 +214,9 @@ test('editor persists independent accounts, never returns keys, and rejects stal
   assert.equal((await request('/api/catalog', { ...input, userIndex: 0, apiKey: '', immichServer: 'http://other.test' })).status, 400)
   assert.doesNotMatch(await (await request('/api/config')).text(), /key-for-|apiKey/)
   assert.equal(statSync(file).mode & 0o777, 0o600)
-  const restored = new ConfigStore(file, '')
+  const restored = new ConfigStore(file)
   assert.deepEqual(restored.current.users.map(x => x.apiKey), ['key-for-one', 'key-for-two'])
   assert.deepEqual(restored.current.users[0].personLinks, [legacy])
-  const inline = new ConfigStore(file, JSON.stringify({ immichServer: 'http://inline.test', users: [] }))
-  assert.equal(inline.current.immichServer, 'http://inline.test')
 })
 
 function albumFixture (assetCount, unmatched) {

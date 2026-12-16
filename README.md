@@ -71,52 +71,13 @@ For a step-by-step walkthrough, see [Share yearly Immich albums with your partne
 
 The picker recognizes names containing exactly one four-digit number (not part of a longer number). It groups by exact name pattern **and owner ID**. An owned, view-only or differently owned album is never used by this rule. If two editable albums from that owner have the same matching name, the rule reports the ambiguity instead of writing to either. It never creates an album or changes anyone's access; the owner still controls which years to share.
 
-### Headless configuration (existing deployments)
+### Coming from the original project
 
-Omit `CONFIG_UI_PASSWORD` and the port mapping to run the scheduler without a web server. The existing read-only file mount and inline `CONFIG` are still supported. For example:
+This project is configured only through the editor. To import an existing `config.json`, put it in the `/data` volume (the container's `node` user, UID 1000, needs write access; do not use a single-file bind mount, because the editor saves by renaming a new file into place). The editor then shows its accounts and rules. The old `CONFIG` environment variable and a read-only `config.json` mount are not supported; for a JSON-only setup use [the original project](https://github.com/alangrainger/immich-person-to-album).
 
-```yaml
-services:
-  immich-person-to-album:
-    image: alangrainger/immich-person-to-album:latest
-    restart: always
-    volumes:
-      - ./config.json:/data/config.json:ro
-```
+### Rule options (saved format)
 
-1. Next to your `docker-compose.yml` file, put a copy of [config.json.example](./data/config.json.example) named `config.json`.
-2. Edit the `config.json` file as required.
-
-### ...or via Inline configuration
-
-Alternatively, you can add the configuration inline in your `docker-compose.yml` file instead of the `volumes` section, like this:
-
-```yaml
-    environment:
-      CONFIG: |
-        {
-          "immichServer": "http://192.168.0.20:2283",
-          "schedule": "*/30 * * * *",
-          "users": [
-            {
-              "apiKey": "XXXXXXXXXX",
-              "personLinks": [
-                {
-                  "description": "Joe and Anna together",
-                  "albumId": "ZZZZZZZZZZ",
-                  "personIds": ["YYYYYYYYYY", "WWWWWWWWWW"],
-                  "logic": "AND",
-                  "noOtherPeople": true
-                }
-              ]
-            }
-          ]
-        }
-```
-
-For migration to the editor, place your existing JSON at `config.json` in a **writable directory** mounted at `/data` (the container's `node` user, UID 1000, needs write access). Do not use a single-file bind mount: the editor saves by renaming a new file into place. Remove inline `CONFIG` before enabling the editor.
-
-### Person link options
+The editor stores each rule in `/data/config.json` with these fields. You normally don't need to edit them by hand.
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
@@ -143,7 +104,7 @@ For migration to the editor, place your existing JSON at `config.json` in a **wr
 
 ### Removing photos that no longer match
 
-Set `"removeUnmatched": true` on a link to keep its album in sync. This is useful after you fix a wrongly tagged face.
+Tick *Remove my unmatched photos from this album* (`removeUnmatched`) on a rule to keep its album in sync. This is useful after you fix a wrongly tagged face.
 
 - The API key also needs the `albumAsset.delete` and `user.read` permissions. `user.read` is used to find out which
   user the API key belongs to, so that photos added to the album by other users are left alone.
@@ -152,9 +113,9 @@ Set `"removeUnmatched": true` on a link to keep its album in sync. This is usefu
 - Photos that other users added to a shared album are never removed.
 - If several links point at the same album, a photo is removed only when it matches none of them.
 - If a person ID in the album's links has no photos at all (for example, after you merge two people), nothing is
-  removed and a warning is logged. Fix the person ID in your config.
+  removed and a warning is logged. Choose the person again in the editor.
 - Photos that only fail the `noOtherPeople` check are not removed.
-- If a sync would remove ten or more photos that are more than half of the album, it is skipped and reported. Set `"allowLargeRemoval": true` to allow it. The check needs the `album.read` permission; without it nothing is removed.
+- If a sync would remove ten or more photos that are more than half of the album, it is skipped and reported. Tick *Allow removing more than half of the album* (`allowLargeRemoval`) to allow it. The check needs the `album.read` permission; without it nothing is removed.
 
 ### Create an API key
 
@@ -166,7 +127,7 @@ Set `"removeUnmatched": true` on a link to keep its album in sync. This is usefu
 6. Give it a name
 7. Grant `asset.read` and `albumAsset.create` for syncing. Add `person.read` and `album.read` for editor discovery. Add `person.statistics` and `album.read` for the rule health and album details in the previews and results; the sync still works without them, but `removeUnmatched` also needs `album.read`. Following a shared series needs `album.read` but **not** `album.create`; creating owned yearly albums needs both. Add `albumAsset.delete` and `user.read` if you enable `removeUnmatched`.
 8. Click **Create**
-9. Copy the new API key into the editor or your headless configuration.
+9. Copy the new API key into the editor.
 
 ### Get your person and album IDs
 

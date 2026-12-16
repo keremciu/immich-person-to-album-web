@@ -37,15 +37,13 @@ export class ConfigStore {
   current?: Config
   revision = randomUUID()
 
-  constructor (readonly file = path.resolve('../data/config.json'), inline = process.env.CONFIG, allowMissing = false) {
-    let text = inline
-    if (!text) {
-      try {
-        text = readFileSync(file, 'utf8')
-      } catch (e) {
-        if (allowMissing && (e as NodeJS.ErrnoException).code === 'ENOENT') return
-        throw e
-      }
+  constructor (readonly file = path.resolve('../data/config.json')) {
+    let text: string
+    try {
+      text = readFileSync(file, 'utf8')
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw e
     }
     let input: unknown
     try { input = JSON.parse(text) } catch { throw new Error('Invalid configuration JSON') }
