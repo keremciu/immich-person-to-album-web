@@ -126,6 +126,6 @@ It will return `{"res":"pong"}` if Immich is accessible to the `immich-person-to
 
 ## Acknowledgements
 
-Thanks to https://github.com/ajb3932/immich-partner-sharing for the idea and for some of the readme text.
+This project is a fork of [alangrainger/immich-person-to-album](https://github.com/alangrainger/immich-person-to-album) by Alan Grainger. The syncing logic and the idea of keeping person albums up to date come from that project, and it is used here under its [AGPL-3.0 license](./LICENSE). This fork adds the web editor, previews, rule health checks and sync results.
 
-The only reason for making this project is that at time of release, the above project [hadn't been updated](https://github.com/ajb3932/immich-partner-sharing/issues/4) to support Immich 2.x.
+Alan's project in turn thanks https://github.com/ajb3932/immich-partner-sharing for the original idea and some of the README text.
